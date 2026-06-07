@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 import OpenAI, { toFile } from 'openai';
-import type { CardData } from '../../types';
+import type { CardData, Rarity } from '../../types';
+
+const RARITY_DESCRIPTIONS: Record<Rarity, string> = {
+  ノーマル: 'ノーマルカードで、シンプルで落ち着いた配色の背景にしてください。',
+  レア: 'レアカードで、銀色のホイル加工とシンプルな光の演出を背景にしてください。',
+  スーパーレア: 'スーパーレアカードで、人物が大きく描かれたダイナミックな構図と煌びやかな光の演出を背景にしてください。',
+  ウルトラレア: 'ウルトラレアカードで、人物の背景は炎や爆発をイメージした特別仕様にしてください。',
+};
 
 function buildPrompt(card: CardData): string {
   const move2Section = card.move2.name
@@ -9,7 +16,7 @@ function buildPrompt(card: CardData): string {
 
   return `アップロードされた写真は、そのままなにも変えずに使ってください。
 
-イメージはウルトラレアカードで、人物の背景は炎や爆発をイメージしてください。
+イメージは${RARITY_DESCRIPTIONS[card.rarity]}
 
 この人物を最近のポケモンカード風にした画像を生成してください。
 
@@ -32,11 +39,13 @@ ${card.stage}
 
 export async function POST(request: Request) {
   try {
-    const { imageBase64, mimeType, cardData } = await request.json() as {
+    const { imageBase64, mimeType, cardData, count } = await request.json() as {
       imageBase64: string;
       mimeType: string;
       cardData: CardData;
+      count?: number;
     };
+    const n = Math.min(Math.max(count ?? 1, 1), 4);
 
     if (!imageBase64 || !cardData) {
       return NextResponse.json({ error: '画像とカードデータが必要です' }, { status: 400 });
@@ -58,17 +67,16 @@ export async function POST(request: Request) {
       model: 'gpt-image-1',
       image: imageFile,
       prompt,
-      n: 1,
+      n,
       size: '1024x1536',
     });
 
-    const result = response.data?.[0];
-    if (!result) {
+    const results = response.data ?? [];
+    if (results.length === 0) {
       return NextResponse.json({ error: '画像データが返されませんでした' }, { status: 500 });
     }
     return NextResponse.json({
-      b64: result.b64_json ?? null,
-      imageUrl: result.url ?? null,
+      images: results.map((r) => ({ b64: r.b64_json ?? null, imageUrl: r.url ?? null })),
     });
   } catch (err) {
     console.error('OpenAI API error:', err);
