@@ -1,10 +1,45 @@
 'use client';
 
-import { useState, useRef, ChangeEvent } from 'react';
-import type { CardData, EnergyType, Move, Stage } from './types';
+import { useState, useRef, useEffect, ChangeEvent } from 'react';
+import type { CardData, EnergyType, Move, Rarity, Stage } from './types';
 
 const ENERGY_TYPES: EnergyType[] = ['炎', '水', '草', '電', '超', '闘', '悪', '鋼', '無色', 'ドラゴン'];
 const STAGES: Stage[] = ['たねポケモン', '1進化', '2進化'];
+const RARITIES: Rarity[] = ['ノーマル', 'レア', 'スーパーレア', 'ウルトラレア'];
+
+interface HistoryEntry {
+  id: string;
+  cardName: string;
+  image: string;
+  createdAt: number;
+}
+
+const HISTORY_KEY = 'pokemon-card-history';
+const HISTORY_LIMIT = 20;
+
+function loadHistory(): HistoryEntry[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(HISTORY_KEY);
+    return raw ? JSON.parse(raw) as HistoryEntry[] : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(entries: HistoryEntry[]) {
+  try {
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, HISTORY_LIMIT)));
+  } catch {
+    // localStorage unavailable or quota exceeded; skip persisting
+  }
+}
+
+function isMoveIncomplete(move: Move): boolean {
+  const fields = [move.name, move.cost, move.damage];
+  const filled = fields.filter((f) => f.trim() !== '');
+  return filled.length > 0 && filled.length < fields.length;
+}
 
 const ENERGY_COLORS: Record<EnergyType, string> = {
   炎: 'bg-red-500',
@@ -27,6 +62,7 @@ const defaultCard: CardData = {
   resistance: '-30',
   retreat: '無色2個',
   stage: 'たねポケモン',
+  rarity: 'ウルトラレア',
   move1: {
     name: 'ファンキーなうごき',
     cost: '炎1個',
@@ -119,10 +155,19 @@ export default function PokemonCardGenerator() {
   const [card, setCard] = useState<CardData>(defaultCard);
   const [uploadedImage, setUploadedImage] = useState<string | null>(null);
   const [uploadedMimeType, setUploadedMimeType] = useState<string>('image/jpeg');
-  const [generatedImage, setGeneratedImage] = useState<string | null>(null);
+  const [generatedImages, setGeneratedImages] = useState<string[]>([]);
+  const [selectedImage, setSelectedImage] = useState<string | null>(null);
+  const [batchCount, setBatchCount] = useState(1);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setHistory(loadHistory());
+  }, []);
+
+  const move2Incomplete = isMoveIncomplete(card.move2);
 
   const handleImageUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -138,24 +183,41 @@ export default function PokemonCardGenerator() {
       setError('画像をアップロードしてください');
       return;
     }
+    if (move2Incomplete) {
+      setError('技2を入力する場合は、技名・コスト・ダメージをすべて入力してください');
+      return;
+    }
     setIsLoading(true);
     setError(null);
-    setGeneratedImage(null);
+    setGeneratedImages([]);
+    setSelectedImage(null);
 
     try {
       const base64 = uploadedImage.split(',')[1];
       const res = await fetch('/api/generate-card', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: base64, mimeType: uploadedMimeType, cardData: card }),
+        body: JSON.stringify({ imageBase64: base64, mimeType: uploadedMimeType, cardData: card, count: batchCount }),
       });
-      const data = await res.json() as { b64?: string; imageUrl?: string; error?: string };
+      const data = await res.json() as { images?: { b64?: string | null; imageUrl?: string | null }[]; error?: string };
       if (!res.ok) throw new Error(data.error ?? 'Generation failed');
-      if (data.b64) {
-        setGeneratedImage(`data:image/png;base64,${data.b64}`);
-      } else if (data.imageUrl) {
-        setGeneratedImage(data.imageUrl);
-      }
+      const images = (data.images ?? [])
+        .map((img) => (img.b64 ? `data:image/png;base64,${img.b64}` : img.imageUrl ?? null))
+        .filter((src): src is string => !!src);
+      setGeneratedImages(images);
+      setSelectedImage(images[0] ?? null);
+
+      const newEntries: HistoryEntry[] = images.map((image, i) => ({
+        id: `${Date.now()}-${i}`,
+        cardName: card.name,
+        image,
+        createdAt: Date.now(),
+      }));
+      setHistory((prev) => {
+        const updated = [...newEntries, ...prev].slice(0, HISTORY_LIMIT);
+        saveHistory(updated);
+        return updated;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'エラーが発生しました');
     } finally {
@@ -163,12 +225,17 @@ export default function PokemonCardGenerator() {
     }
   };
 
-  const handleDownload = () => {
-    if (!generatedImage) return;
+  const handleDownload = (src: string | null) => {
+    if (!src) return;
     const a = document.createElement('a');
-    a.href = generatedImage;
+    a.href = src;
     a.download = `${card.name}-pokemon-card.png`;
     a.click();
+  };
+
+  const handleClearHistory = () => {
+    setHistory([]);
+    saveHistory([]);
   };
 
   const updateCard = <K extends keyof CardData>(field: K, value: CardData[K]) => {
@@ -253,6 +320,16 @@ export default function PokemonCardGenerator() {
                   </select>
                 </div>
               </div>
+              <div className="flex flex-col gap-1">
+                <label className="text-xs font-medium text-gray-600">カードレアリティ</label>
+                <select
+                  value={card.rarity}
+                  onChange={(e) => updateCard('rarity', e.target.value as Rarity)}
+                  className="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                >
+                  {RARITIES.map((r) => <option key={r} value={r}>{r}</option>)}
+                </select>
+              </div>
             </div>
 
             {/* Stats */}
@@ -267,13 +344,33 @@ export default function PokemonCardGenerator() {
 
             {/* Moves */}
             <MoveSection label="技 1" move={card.move1} onChange={(f, v) => updateMove('move1', f, v)} />
-            <MoveSection label="技 2（任意）" move={card.move2} onChange={(f, v) => updateMove('move2', f, v)} />
+            <div>
+              <MoveSection label="技 2（任意）" move={card.move2} onChange={(f, v) => updateMove('move2', f, v)} />
+              {move2Incomplete && (
+                <p className="mt-2 text-xs text-red-500">
+                  技2を入力する場合は、技名・コスト・ダメージをすべて入力してください
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Right: Preview */}
           <div className="space-y-4">
             <div className="bg-white rounded-2xl p-5 shadow-sm">
-              <h2 className="text-sm font-bold text-gray-800 mb-4">生成されたカード</h2>
+              <div className="flex items-center justify-between mb-4">
+                <h2 className="text-sm font-bold text-gray-800">生成されたカード</h2>
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-medium text-gray-600">枚数</label>
+                  <select
+                    value={batchCount}
+                    onChange={(e) => setBatchCount(Number(e.target.value))}
+                    disabled={isLoading}
+                    className="border border-gray-300 rounded-lg px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-orange-400"
+                  >
+                    {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n}枚</option>)}
+                  </select>
+                </div>
+              </div>
 
               {/* Preview area */}
               <div className="bg-gray-100 rounded-xl overflow-hidden" style={{ aspectRatio: '63/88' }}>
@@ -284,9 +381,9 @@ export default function PokemonCardGenerator() {
                       <span className="text-sm font-medium">AIが生成中...</span>
                       <span className="text-xs text-center px-4 text-gray-400">30〜60秒かかります</span>
                     </div>
-                  ) : generatedImage ? (
+                  ) : selectedImage ? (
                     <img
-                      src={generatedImage}
+                      src={selectedImage}
                       alt="生成されたポケモンカード"
                       className="w-full h-full object-contain"
                     />
@@ -301,6 +398,21 @@ export default function PokemonCardGenerator() {
                 </div>
               </div>
 
+              {generatedImages.length > 1 && (
+                <div className="mt-3 grid grid-cols-4 gap-2">
+                  {generatedImages.map((src, i) => (
+                    <button
+                      key={i}
+                      onClick={() => setSelectedImage(src)}
+                      className={`rounded-lg overflow-hidden border-2 transition-colors ${selectedImage === src ? 'border-orange-500' : 'border-transparent hover:border-orange-300'}`}
+                      style={{ aspectRatio: '63/88' }}
+                    >
+                      <img src={src} alt={`候補${i + 1}`} className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {error && (
                 <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-600">
                   {error}
@@ -310,14 +422,14 @@ export default function PokemonCardGenerator() {
               <div className="mt-4 flex flex-col gap-2">
                 <button
                   onClick={handleGenerate}
-                  disabled={isLoading || !uploadedImage}
+                  disabled={isLoading || !uploadedImage || move2Incomplete}
                   className="w-full py-3 px-4 bg-orange-500 hover:bg-orange-600 active:bg-orange-700 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-bold rounded-xl transition-colors text-sm"
                 >
                   {isLoading ? '生成中...' : '✨ カードを生成する'}
                 </button>
-                {generatedImage && (
+                {selectedImage && (
                   <button
-                    onClick={handleDownload}
+                    onClick={() => handleDownload(selectedImage)}
                     className="w-full py-3 px-4 bg-white border border-gray-300 hover:bg-gray-50 text-gray-700 font-medium rounded-xl transition-colors text-sm"
                   >
                     ⬇ ダウンロード
@@ -325,6 +437,31 @@ export default function PokemonCardGenerator() {
                 )}
               </div>
             </div>
+
+            {/* History */}
+            {history.length > 0 && (
+              <div className="bg-white rounded-2xl p-5 shadow-sm">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-sm font-bold text-gray-800">生成履歴</h2>
+                  <button onClick={handleClearHistory} className="text-xs text-gray-400 hover:text-red-500 transition-colors">
+                    履歴をクリア
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {history.map((entry) => (
+                    <button
+                      key={entry.id}
+                      onClick={() => setSelectedImage(entry.image)}
+                      title={entry.cardName}
+                      className="rounded-lg overflow-hidden border-2 border-transparent hover:border-orange-300 transition-colors"
+                      style={{ aspectRatio: '63/88' }}
+                    >
+                      <img src={entry.image} alt={entry.cardName} className="w-full h-full object-cover" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Prompt preview */}
             <details className="bg-white rounded-2xl shadow-sm">
